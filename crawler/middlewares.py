@@ -1,6 +1,7 @@
 """下载器中间件：随机 UA + 代理池调度。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from crawler.proxy_pool import ProxyPool
@@ -37,7 +38,9 @@ class RandomUserAgentMiddleware:
 class ProxyPoolMiddleware:
     """把请求分发到代理池里的代理上；429/502/503/504 或连接异常时换一个代理重试。
 
-    重试上限由 PROXY_MAX_ROTATE 控制（请求 meta["proxy_rotations"]），防止坏代理把请求打成死循环。
+    - 429（限速）：代理是好的，只让该出口冷却 + 按 Retry-After 退避，不计入失败淘汰；
+    - 502/503/504/连接异常：算代理故障，累计失败次数达到 max_failures 淘汰；
+    - 重试上限由 PROXY_MAX_ROTATE 控制（请求 meta["proxy_rotations"]），防止坏代理把请求打成死循环。
     """
 
     def __init__(self, pool: ProxyPool | None, max_rotate: int = 6, crawler=None) -> None:
@@ -74,21 +77,26 @@ class ProxyPoolMiddleware:
         if self.pool is None or request.meta.get("dont_proxy"):
             return None
         request.meta.setdefault("proxy_rotations", 0)
-        proxy = self.pool.get()
+        tried = set(request.meta.get("proxy_tried") or ())
+        proxy = self.pool.get(exclude=tried)
         if proxy:
             request.meta["proxy"] = proxy
         else:
             self.logger.warning("proxy pool returned None for %s %s (meta=%s)", request.method, request.url, {k: v for k, v in request.meta.items() if k in ("proxy", "proxy_rotations", "dont_proxy")})
         return None
 
-    def _rotate(self, request, reason: str):
+    def _rotate(self, request, reason: str, *, rate_limited: bool = False, retry_after: float = 0.0):
         proxy = request.meta.get("proxy")
         if proxy and self.pool is not None:
-            newly_evicted = self.pool.report_failure(proxy)
-            self._inc("proxy_pool/failures")
-            if newly_evicted:
-                self._inc("proxy_pool/evictions")
-                self.logger.warning("proxy evicted after %d failures: %s", self.pool.max_failures, proxy)
+            if rate_limited:
+                self.pool.report_rate_limited(proxy, retry_after)
+                self._inc("proxy_pool/rate_limited")
+            else:
+                newly_evicted = self.pool.report_failure(proxy)
+                self._inc("proxy_pool/failures")
+                if newly_evicted:
+                    self._inc("proxy_pool/evictions")
+                    self.logger.warning("proxy evicted after %d failures: %s", self.pool.max_failures, proxy)
 
         rotations = int(request.meta.get("proxy_rotations", 0) or 0)
         if self.pool is None or rotations >= self.max_rotate:
@@ -100,6 +108,11 @@ class ProxyPoolMiddleware:
         new_meta.pop("proxy", None)
         new_meta["proxy_rotations"] = rotations + 1
         new_meta["proxy_rotate_reason"] = reason
+        if proxy:  # 下次选代理避开刚出问题的出口，尽量换一条线
+            tried = list(request.meta.get("proxy_tried") or [])
+            if proxy not in tried:
+                tried.append(proxy)
+            new_meta["proxy_tried"] = tried
         retry = request.replace(
             meta=new_meta,
             dont_filter=True,
@@ -109,10 +122,21 @@ class ProxyPoolMiddleware:
         self._inc_reason(reason)
         return retry
 
-    def process_response(self, request, response):
+    async def process_response(self, request, response):
         if self.pool is None or "proxy" not in request.meta:
             return response
-        if response.status in (429, 502, 503, 504):
+        if response.status == 429:
+            try:
+                retry_after = float(response.headers.get("Retry-After", "0.5"))
+            except (TypeError, ValueError):
+                retry_after = 0.5
+            retry = self._rotate(request, "http_429", rate_limited=True, retry_after=retry_after)
+            if retry is None:
+                return response
+            # 异步退避，等限速窗口释放再重试，同时给其他并发请求降速（Scrapy 2.20 支持异步下载器中间件）
+            await asyncio.sleep(min(max(retry_after, 0.0), 1.0) + 0.02)
+            return retry
+        if response.status in (502, 503, 504):
             retry = self._rotate(request, f"http_{response.status}")
             if retry is not None:
                 return retry

@@ -49,6 +49,27 @@ def test_success_offsets_failure():
     assert "p1" not in pool.alive()
 
 
+def test_rate_limited_does_not_evict_and_cools_down():
+    # 429 只说明出口被限速，代理本身是好的：无论触发多少次都不能淘汰
+    pool, _ = make_pool(["p1", "p2", "p3", "p4"], max_failures=3, min_alive=2)
+    assert pool.get() is not None
+    for _ in range(10):
+        pool.report_rate_limited("p1", retry_after=5.0)
+    assert "p1" in pool.alive()
+    assert pool.stats()["evicted"] == 0
+    # 冷却期内优先把流量分给其他出口
+    got = {pool.get() for _ in range(80)}
+    assert "p1" not in got and got <= {"p2", "p3", "p4"}
+
+
+def test_get_excludes_tried_proxies_and_falls_back():
+    pool, _ = make_pool(["p1", "p2", "p3"])
+    got = {pool.get(exclude={"p1", "p2"}) for _ in range(30)}
+    assert got == {"p3"}
+    # 全部被排除时不能返回 None，退回全量里挑一个继续重试
+    assert pool.get(exclude={"p1", "p2", "p3"}) in {"p1", "p2", "p3"}
+
+
 def test_refresh_when_alive_below_min():
     seq = [["p1"], ["p1", "p2", "p3"]]
     calls = {"n": 0}

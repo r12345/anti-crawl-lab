@@ -23,7 +23,7 @@
 | 3 代理轮换（同速率） | 120 请求 **120 成功 / 100%**，429 共 **0** 次，p50 10.2 ms | 同上 |
 | 坏代理淘汰 | 失败 3 次即淘汰，请求自动换代理重试，**0 条丢失** | 采集报告 `proxy_pool/evictions = 1` |
 | 滑块缺口识别 | 15 轮随机挑战 **15/15 命中**，匹配残差 0.25–0.31，模拟拖动耗时 340–640 ms | `pytest tests/test_captcha.py` |
-| 自动化测试 | **39 passed**（单元 + 靶场集成 + 端到端 + 断点续跑去重） | `pytest -q` |
+| 自动化测试 | **41 passed**（单元 + 靶场集成 + 端到端 + 断点续跑去重） | `pytest -q` |
 
 对照实验原始输出（`data/benchmark.json`，3 线程、每线程请求后 sleep 0.22s，约 13 req/s）：
 
@@ -86,8 +86,8 @@ flowchart LR
 | 1 | UA 校验：`Scrapy/*`、`python-requests/*`、`curl/*` 直接 403 | 请求中间件随机切换浏览器 UA | `crawler/middlewares.py::RandomUserAgentMiddleware` |
 | 2 | Referer 校验：详情页要求来自列表页 | `response.follow(..., headers={"Referer": ...})` 显式带 Referer | `crawler/spiders/gov_news.py::parse_list` |
 | 3 | 数字混淆：发布时间/浏览量/正文数字全是 `<span class="d" data-k="s3"></span>` 占位 | 执行站点 `span_map.js` 导出映射，lxml 还原占位节点 | `crawler/spiders/gov_news.py::parse_span_map`、`crawler/parsers.py::restore_spans` |
-| 4 | 按出口 IP 限速 8 req/s，超限 429 + `Retry-After` | 代理池中间件：**429 不走默认重试**（那只会在同一 IP 上硬撞），而是换一个出口重试，单请求最多换 6 次 | `crawler/middlewares.py::ProxyPoolMiddleware` |
-| 5 | 代理池 API 里混了 1 个故障代理（固定 502） | 自写代理池：随机取用、失败 3 次淘汰、可用不足 3 个自动刷新、成功一次抵消一次失败、并发加锁 | `crawler/proxy_pool.py` |
+| 4 | 按出口 IP 限速 8 req/s，超限 429 + `Retry-After` | 代理池中间件：**429 不走默认重试**（那只会在同一 IP 上硬撞），而是让该出口冷却、按 `Retry-After` 异步退避并换一个出口重试，单请求最多换 6 次；429 **不计入代理失败淘汰** | `crawler/middlewares.py::ProxyPoolMiddleware` |
+| 5 | 代理池 API 里混了 1 个故障代理（固定 502） | 自写代理池：随机取用、502/连接异常失败 3 次淘汰、可用不足 3 个自动刷新、成功一次抵消一次失败、并发加锁 | `crawler/proxy_pool.py` |
 | 6 | 章节正文 RC4 加密：先 `POST /api/getchptkey` 换 60s 有效 key，再 `GET /api/getchpcontent` 取 base64 密文，无 key 422 / 假 key 403 | Scrapy 链式请求（POST → GET），密文交给站点 `crypto.js` 的 `chpDecrypt` 解密 | `crawler/spiders/novel.py`、`lab/assets/crypto.js` |
 | 7 | 快讯接口 `sign`：md5 被 webpack 打成 bundle，且 `ts` 只有 60s 窗口，错签/过期都 403 | 不重写拼接规则，execjs 直接调 bundle 导出的 `telegraphSign(page, ts)` | `crawler/spiders/cls_news.py`、`lab/assets/sign.js` |
 | 8 | 滑块验证：洞口被压暗（×0.32）、要求拖动轨迹（≥5 点、x/t 非递减、150–5000ms）、坐标误差 ≤4px、错 3 次作废；通过后发 token 才能取数 | 亮度归一化模板匹配找缺口 + ease-out 拟人轨迹 + token 换数据 | `crawler/captcha.py`、`lab/app.py::captcha_verify` |
@@ -97,7 +97,7 @@ flowchart LR
 ### 两个值得单说的设计
 
 **① 为什么 429 不交给 Scrapy 自带的 RetryMiddleware？**
-默认重试只是把同一个请求排队再发一次，代理没变，限速是按出口 IP 算的，重试 10 次还是 429。这里把 429 从 `RETRY_HTTP_CODES` 里拿掉，由 `ProxyPoolMiddleware.process_response` 上报失败、换一个代理重新调度（`request.replace(meta=..., dont_filter=True)`），并给原代理记一次失败。
+默认重试只是把同一个请求排队再发一次，代理没变，限速是按出口 IP 算的，重试 10 次还是 429。这里把 429 从 `RETRY_HTTP_CODES` 里拿掉，由 `ProxyPoolMiddleware.process_response` 处理：给被限速的出口打冷却标记（`report_rate_limited`，**不计入失败淘汰**），按响应里的 `Retry-After` 异步退避，再换一个不在冷却期的代理重新调度（`request.replace(meta=..., dont_filter=True)`）。只有 502/503/504/连接异常才算代理故障，累计 3 次才淘汰。
 
 **② 滑块为什么要「亮度归一化」的模板匹配？**
 靶场和真实滑块一样，背景图上的缺口是把原图压暗得到的。直接拿拼图块和背景做像素差，最相似的位置反而不是真缺口；这里对每个候选横坐标 $x$ 用最小二乘拟合亮度系数
