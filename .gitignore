@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 运行产物
+data/
+*.log
+lab.log
+run_debug.log
+
+# IDE
+.idea/
+.vscode/

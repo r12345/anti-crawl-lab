@@ -1,0 +1,44 @@
+services:
+  lab:
+    build: .
+    command: >
+      python -m scripts.run_lab --host 0.0.0.0 --port 8100
+      --advertise-host lab --proxy-ports 8101,8102,8103,8199
+    ports:
+      - "8100:8100"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+
+  crawler:
+    build: .
+    depends_on:
+      lab:
+        condition: service_healthy
+      mongo:
+        condition: service_started
+      redis:
+        condition: service_started
+    environment:
+      LAB_BASE_URL: http://lab:8100
+      PROXY_API_URL: http://lab:8100/proxy/pool
+      CRAWL_DATA_FILE: /app/data/items.jsonl
+      CRAWL_REPORT_FILE: /app/data/run_report.json
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: anti_crawl_lab
+      REDIS_URL: redis://redis:6379/0
+      CRAWL_LOG_LEVEL: WARNING
+    command: >
+      sh -c "python -m crawler.run --spiders gov_news,novel,cls_news"
+    volumes:
+      - ./data:/app/data
