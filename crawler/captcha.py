@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import random
+import time
 
 import httpx
 import numpy as np
@@ -68,22 +69,43 @@ def build_trail(offset: int, rng: random.Random | None = None) -> list[dict]:
     return points
 
 
-def solve_slider(base_url: str, *, timeout: float = 15.0, rng: random.Random | None = None) -> dict:
+def _request(client: httpx.Client, method: str, url: str, *, retries: int = 3, **kwargs) -> httpx.Response:
+    """被限速（429）时按 Retry-After 等待后重试——真实站点和靶场都会限速，等一等比硬撞稳。"""
+    resp = client.request(method, url, **kwargs)
+    for _ in range(retries):
+        if resp.status_code != 429:
+            break
+        time.sleep(float(resp.headers.get("retry-after", "0.3")) + 0.05)
+        resp = client.request(method, url, **kwargs)
+    return resp
+
+
+def solve_slider(
+    base_url: str,
+    *,
+    timeout: float = 15.0,
+    rng: random.Random | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict:
     """完整走一遍：拿挑战 -> 找缺口 -> 拖动 -> 换 token -> 取受保护数据。"""
     base = base_url.rstrip("/")
-    headers = {
+    req_headers = {
         "User-Agent": DEFAULT_HEADERS["User-Agent"],
         "Referer": base + "/captcha/",
     }
-    with httpx.Client(timeout=timeout, headers=headers, trust_env=False) as client:
-        ch = client.get(base + "/captcha/slider")
+    if headers:
+        req_headers.update(headers)
+    with httpx.Client(timeout=timeout, headers=req_headers, trust_env=False) as client:
+        ch = _request(client, "GET", base + "/captcha/slider")
         if ch.status_code != 200:
             raise CaptchaError(f"get challenge failed: {ch.status_code} {ch.text[:120]}")
         data = ch.json()
 
         offset, score = find_gap(base64.b64decode(data["bg"]), base64.b64decode(data["puzzle"]))
         trail = build_trail(offset, rng)
-        resp = client.post(
+        resp = _request(
+            client,
+            "POST",
             base + "/captcha/verify",
             json={"token": data["token"], "x": trail[-1]["x"], "trail": trail},
         )
@@ -91,7 +113,7 @@ def solve_slider(base_url: str, *, timeout: float = 15.0, rng: random.Random | N
         if resp.status_code != 200 or not body.get("pass"):
             raise CaptchaError(f"verify failed: {resp.status_code} {body or resp.text[:160]}")
 
-        r = client.get(base + "/captcha/data", headers={"X-Captcha-Token": body["captcha_token"]})
+        r = _request(client, "GET", base + "/captcha/data", headers={"X-Captcha-Token": body["captcha_token"]})
         if r.status_code != 200:
             raise CaptchaError(f"fetch data failed: {r.status_code} {r.text[:160]}")
         return {"offset": offset, "score": round(score, 3), "elapsed_ms": body.get("elapsed_ms", 0), "items": r.json()["items"]}

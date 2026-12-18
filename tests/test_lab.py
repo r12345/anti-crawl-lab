@@ -158,17 +158,15 @@ def test_cls_sign_and_ts_window(lab):
 
 def test_captcha_requires_human_trail_and_right_offset(lab):
     base = lab["base_url"]
-    ip = fresh_ip()
-    h = {"User-Agent": BROWSER_UA, "X-Forwarded-For": ip}
+    ip_solver = fresh_ip()  # 求解器用一个独立出口桶
+    ip = fresh_ip()  # 后面故意发错的请求用另一个出口桶
 
     # 1) 求解器完整流程（带合规轨迹）可以通过并取到数据
-    #    先清空 127.0.0.1 的限速窗口，求解器直连用的就是这个出口
-    time.sleep(1.1)
-    result = solve_slider(base)
+    result = solve_slider(base, headers={"X-Forwarded-For": ip_solver})
     assert len(result["items"]) == 5
     assert result["score"] < 2.0
 
-    # 后面故意发错请求，用另一个出口桶，避免把求解器的桶打满
+    h = {"User-Agent": BROWSER_UA, "X-Forwarded-For": ip}
     ch = httpx.get(base + "/captcha/slider", headers=h, trust_env=False, timeout=5).json()
 
     # 2) 只有坐标、没有轨迹 -> 403
